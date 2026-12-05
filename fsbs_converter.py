@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 try:
     import tkinter as tk
@@ -34,7 +35,7 @@ except ImportError:  # CLI still works without tkinter
     tk = None
 
 APP_NAME = "Full 3D FSBS and MVC Converter"
-APP_VERSION = "1.1"
+APP_VERSION = "1.2"
 IS_WIN = os.name == "nt"
 NO_WINDOW = 0x08000000 if IS_WIN else 0  # CREATE_NO_WINDOW
 EXE = ".exe" if IS_WIN else ""
@@ -841,6 +842,83 @@ def _remove_quietly(path):
         pass
 
 
+def fix_fsbs_display_size(path, on_log=lambda m: None):
+    """ffmpeg's Matroska muxer halves DisplayWidth when stereo_mode=left_right is set (it assumes
+    the screen shows one eye), so a 7680x2160 FSBS file says 'display 3840x2160' and many players
+    and TVs then treat it as Half SBS (GitHub issue #2). Patch DisplayWidth/DisplayHeight in place
+    back to the full frame size (and fix the Tracks CRC-32 if ffmpeg wrote one). Never raises."""
+    try:
+        with open(path, "r+b") as f:
+            head = bytearray(f.read(4 << 20))
+
+            def vint(i, keep):
+                first = head[i]
+                n, m = 1, 0x80
+                while n <= 8 and not first & m:
+                    n, m = n + 1, m >> 1
+                v = first if keep else first & (m - 1)
+                for k in range(1, n):
+                    v = (v << 8) | head[i + k]
+                return v, i + n, n
+
+            found = {}
+
+            def walk(i, end, depth):
+                while i < end - 1:
+                    eid, j, _ = vint(i, True)
+                    size, k, sn = vint(j, False)
+                    unknown = size == (1 << (7 * sn)) - 1
+                    stop = end if unknown else min(end, k + size)
+                    if eid == 0x18538067:                        # Segment
+                        walk(k, stop, depth + 1)
+                        return
+                    if eid == 0x1F43B675:                        # Cluster: header is done
+                        return
+                    if eid == 0x1654AE6B:                        # Tracks
+                        found["tracks"] = (k, stop)
+                        walk(k, stop, depth + 1)
+                    elif eid in (0xAE, 0xE0):                    # TrackEntry, Video
+                        walk(k, stop, depth + 1)
+                        if eid == 0xAE and "dw" in found:
+                            return
+                    elif eid in (0xB0, 0xBA, 0x54B0, 0x54BA):
+                        found.setdefault({0xB0: "pw", 0xBA: "ph", 0x54B0: "dw",
+                                          0x54BA: "dh"}[eid], (k, size))
+                    if unknown:
+                        return
+                    i = stop
+
+            walk(0, len(head), 0)
+            if "dw" not in found or "pw" not in found:
+                return False
+            changed = False
+            for disp, pix in (("dw", "pw"), ("dh", "ph")):
+                if disp not in found or pix not in found:
+                    continue
+                pk, pn = found[pix]
+                want = int.from_bytes(head[pk:pk + pn], "big")
+                dk, dn = found[disp]
+                if int.from_bytes(head[dk:dk + dn], "big") == want:
+                    continue
+                if want >= 1 << (8 * dn):
+                    return False
+                head[dk:dk + dn] = want.to_bytes(dn, "big")
+                f.seek(dk)
+                f.write(head[dk:dk + dn])
+                changed = True
+            if changed and "tracks" in found:
+                tk, tend = found["tracks"]
+                if head[tk] == 0xBF and head[tk + 1] == 0x84:   # CRC-32 element first in Tracks
+                    crc = zlib.crc32(bytes(head[tk + 6:tend])) & 0xFFFFFFFF
+                    f.seek(tk + 2)
+                    f.write(crc.to_bytes(4, "little"))
+            if changed:
+                on_log("Set MKV display size to the full side-by-side frame (so players detect Full SBS)")
+            return changed
+    except (OSError, IndexError, ValueError):
+        return False
+
+
 def parse_time(t):
     """'1:02:03', '20:00', '75.5' -> seconds"""
     t = str(t).strip()
@@ -897,6 +975,7 @@ def convert_one(ffmpeg, ffprobe, src, size, opts, on_progress, on_log, cancel_ev
             _remove_quietly(dst)
             raise
         if rc == 0:
+            fix_fsbs_display_size(dst, on_log)
             on_progress(1.0, "", "")
             return dst
         if layout == "mvhevc" and not got and vi + 1 < len(MV_VIEW_VARIANTS):
@@ -1081,6 +1160,7 @@ def convert_mvc(ffmpeg, src, info, o, on_progress, on_log, cancel_event):
                                % (rc, fp.returncode, "\n".join(tail[-6:]), "\n".join(ftail[-10:])))
         if fp.returncode not in (0, None):
             on_log("Warning: FRIM exited with code %s - check the end of the movie." % fp.returncode)
+        fix_fsbs_display_size(dst, on_log)
         on_progress(1.0, "", "")
         return dst
     finally:

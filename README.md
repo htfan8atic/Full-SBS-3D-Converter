@@ -12,8 +12,6 @@ A Windows app for converting 3D videos or movies into **Full Side-by-Side (FSBS)
 
 The app is a graphical front end for **FFmpeg**, plus **FRIM** for Blu-ray 3D and **x264-mvc** or **FRIM Encoder** for MVC output. It handles **HDR** and **Dolby Vision → SDR** tone mapping with adjustable brightness, previews a frame before you convert, and keeps your audio, subtitles and chapters.
 
-<p align="center"><img src="app-gui-screenshot.png" alt="Screenshot of the app GUI"></p>
-
 ---
 
 ## Features
@@ -58,7 +56,7 @@ The app is a graphical front end for **FFmpeg**, plus **FRIM** for Blu-ray 3D an
 ## Installation
 
 ### 1. Download this app
-Download the latest `Full-SBS-3D-Converter-v1.1.zip` from the **Releases** page and unzip it to a simple location, for example:
+Download the latest `Full-SBS-3D-Converter-v1.2.zip` from the **Releases** page and unzip it to a simple location, for example:
 
 ```
 C:\Full-SBS-3D-Converter\
@@ -227,7 +225,7 @@ python fsbs_converter.py --cli --help
 
 ## Credits
 
-**By ht2tweak and Claude AI**, version 1.1.
+**By ht2tweak and Claude AI**, version 1.2.
 
 This app uses, but does not include:
 - **FFmpeg**: <https://ffmpeg.org> (LGPL/GPL); Windows builds by Gyan Doshi, <https://www.gyan.dev/ffmpeg/builds/>
