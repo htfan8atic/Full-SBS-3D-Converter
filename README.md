@@ -56,7 +56,7 @@ The app is a graphical front end for **FFmpeg**, plus **FRIM** for Blu-ray 3D an
 ## Installation
 
 ### 1. Download this app
-Download the latest `Full-SBS-3D-Converter-v1.2.zip` from the **Releases** page and unzip it to a simple location, for example:
+Download the latest `Full-SBS-3D-Converter-v1.3.zip` from the **Releases** page and unzip it to a simple location, for example:
 
 ```
 C:\Full-SBS-3D-Converter\
@@ -147,7 +147,11 @@ The top of the window has one row each for **ffmpeg**, **FRIM** and **x264-mvc**
    - **75 nits**: bright, recommended for 3D glasses
    - **50 nits**: brighter still
    - **100 nits**: standard
-   - **Curve**: *mobius* keeps the most brightness and is the default.
+   - **Curve**:
+     - *mobius* (default) keeps the most brightness, but very bright scenes can look washed out or over-saturated.
+     - *spline* (mpv's default curve) rolls highlights off more smoothly, so bright faces and skies keep their detail. The picture is a little darker overall; if it is too dark, try 50 nits.
+     - *bt.2446a* (the ITU broadcast standard) keeps the most highlight detail and is the darkest of the three.
+     - With spline and bt.2446a, very bright colours soften slightly toward white instead of staying fully saturated, which looks more natural. Compare curves with **Preview frame** on a bright scene.
 5. **Preview**: type a time (e.g. `01:10:00`) and click **Preview frame**. You will see the left and right eye exactly as the output will look. Check a bright and a dark scene, then adjust brightness or saturation if needed.
 6. Click **CONVERT!**. The progress bars show speed and ETA. Output is saved next to the source, or in the **Save to** folder, as `<name>_FSBS_3840x1080.mkv` / `<name>_FSBS_7680x2160.mkv` / `<name>_MVC_1920x1080.mkv`.
 
@@ -225,7 +229,7 @@ python fsbs_converter.py --cli --help
 
 ## Credits
 
-**By ht2tweak and Claude AI**, version 1.2.
+**By ht2tweak and Claude AI**, version 1.3.
 
 This app uses, but does not include:
 - **FFmpeg**: <https://ffmpeg.org> (LGPL/GPL); Windows builds by Gyan Doshi, <https://www.gyan.dev/ffmpeg/builds/>

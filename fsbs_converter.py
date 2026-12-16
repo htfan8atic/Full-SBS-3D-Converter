@@ -13,9 +13,11 @@ GUI : python fsbs_converter.py
 CLI : python fsbs_converter.py --cli INPUT [INPUT...] --size 3840 [--size 7680] ...
 """
 
+import atexit
 import fractions
 import glob
 import json
+import math
 import os
 import queue
 import re
@@ -35,7 +37,7 @@ except ImportError:  # CLI still works without tkinter
     tk = None
 
 APP_NAME = "Full 3D FSBS and MVC Converter"
-APP_VERSION = "1.2"
+APP_VERSION = "1.3"
 IS_WIN = os.name == "nt"
 NO_WINDOW = 0x08000000 if IS_WIN else 0  # CREATE_NO_WINDOW
 EXE = ".exe" if IS_WIN else ""
@@ -415,6 +417,8 @@ TM_ENGINES = {"nits": "Nits target (GPU DV + CPU tone map) - recommended",
               "zscale": "Nits target, CPU only (HDR10/HLG, not DV)"}
 ADAPTIVE_CURVES = ["spline", "bt.2390", "bt.2446a", "st2094-40", "mobius", "hable", "reinhard"]  # libplacebo
 ZSCALE_CURVES = ["mobius", "reinhard", "hable"]                                                    # ffmpeg tonemap
+LUT_CURVES = ["spline", "bt.2446a"]                                     # app-generated 3D LUT (nits target)
+NITS_CURVES = ["mobius", "spline", "bt.2446a", "reinhard", "hable"]     # curve list for the nits engines
 TM_CURVES = ADAPTIVE_CURVES  # every valid curve name
 SDR_NITS = {50: "50 nits (very bright)", 75: "75 nits (bright, recommended for 3D)",
             100: "100 nits (standard)", 150: "150 nits (dimmer)", 203: "203 nits (reference, dim)"}
@@ -451,6 +455,178 @@ def vulkan_device(setting):
     return s
 
 
+# ---- Spline / BT.2446a tone curves (v1.3)
+# ffmpeg's tonemap filter only has mobius / reinhard / hable, and libplacebo (which has spline and
+# bt.2446a) cannot aim at a nits target. So for these two curves the app computes a 3D LUT itself:
+# PQ BT.2020 RGB in -> tone-mapped, gamut-mapped linear BT.709 out (1.0 = the nits target), which
+# ffmpeg's lut3d filter applies to every frame. The LUT is generated once per curve/nits/peak
+# (about half a second) into a temp folder that is deleted when the app exits.
+
+_PQ_M1, _PQ_M2 = 2610 / 16384, 2523 / 4096 * 128
+_PQ_C1, _PQ_C2, _PQ_C3 = 3424 / 4096, 2413 / 4096 * 32, 2392 / 4096 * 32
+
+
+def pq_to_nits(e):
+    if e <= 0:
+        return 0.0
+    p = e ** (1 / _PQ_M2)
+    return 10000.0 * (max(p - _PQ_C1, 0.0) / (_PQ_C2 - _PQ_C3 * p)) ** (1 / _PQ_M1)
+
+
+def nits_to_pq(nits):
+    p = (max(nits, 0.0) / 10000.0) ** _PQ_M1
+    return ((_PQ_C1 + _PQ_C2 * p) / (1 + _PQ_C3 * p)) ** _PQ_M2
+
+
+def spline_curve(src_peak, dst_peak):
+    """libplacebo-style spline (mpv's default), worked in PQ space: a gentle linear toe up to an adapted
+    knee, then a cubic shoulder that lands on the target peak with zero curvature. nits -> nits."""
+    in_max, out_max = nits_to_pq(src_peak), nits_to_pq(dst_peak)
+    if in_max <= out_max:
+        return lambda n: min(n, dst_peak)
+    src_knee = min(max(0.4, 0.1 * in_max), 0.8 * in_max)        # libplacebo knee_default/min/max
+    dst_knee = src_knee + (out_max * src_knee / in_max - src_knee) * 0.4   # knee_adaptation
+    ratio = min(max(1.5 * (in_max / out_max - 1.0), 0.2), 1.2)   # slope_tuning / slope_offset
+    slope = (dst_knee / src_knee) ** (0.5 * ratio)               # spline_contrast 0.5
+    i_min, i_max = -src_knee, in_max - src_knee
+    o_min, o_max = -dst_knee, out_max - dst_knee
+    pa = (o_min - slope * i_min) / (i_min * i_min)
+    t = 2 * i_max * i_max
+    qa = (slope * i_max - o_max) / (i_max * t)
+    qb = -3 * (slope * i_max - o_max) / t
+
+    def f(n):
+        x = nits_to_pq(min(n, src_peak)) - src_knee
+        x = ((qa * x + qb) * x + slope) * x if x > 0 else (pa * x + slope) * x
+        return min(pq_to_nits(x + dst_knee), dst_peak)
+    return f
+
+
+def bt2446a_curve(src_peak, dst_peak):
+    """ITU-R BT.2446 Method A luminance mapping, with the SDR peak set to the nits target. nits -> nits."""
+    p_hdr = 1 + 32 * (src_peak / 10000.0) ** (1 / 2.4)
+    p_sdr = 1 + 32 * (dst_peak / 10000.0) ** (1 / 2.4)
+    lh = math.log(p_hdr)
+
+    def f(n):
+        y = (min(max(n, 0.0), src_peak) / src_peak) ** (1 / 2.4)
+        y = math.log(1 + (p_hdr - 1) * y) / lh
+        if y <= 0.7399:
+            y = 1.0770 * y
+        elif y < 0.9909:
+            y = (-1.1510 * y + 2.7811) * y - 0.6302
+        else:
+            y = 0.5 * y + 0.5
+        return dst_peak * ((p_sdr ** y - 1) / (p_sdr - 1)) ** 2.4
+    return f
+
+
+LUT_SIZE = 65
+LUT_MAXRGB_WEIGHT = 0.8   # 0 = map luminance (bright colours bleach to white), 1 = map max(R,G,B) (stay
+                          # fully saturated, "cartoonish"); 0.8 keeps colour while letting highlights soften
+_lut_dir = None
+
+
+def _lut_folder():
+    global _lut_dir
+    if _lut_dir is None or not os.path.isdir(_lut_dir):
+        base = tempfile.gettempdir()
+        if "'" in base:                       # a quote can't be passed inside an ffmpeg filter argument
+            base = os.path.dirname(os.path.abspath(sys.argv[0] or __file__))
+        _lut_dir = tempfile.mkdtemp(prefix="fsbs_luts_", dir=base)
+        atexit.register(shutil.rmtree, _lut_dir, True)
+    return _lut_dir
+
+
+def ff_filter_path(path):
+    """A file path as an ffmpeg filter option value (Windows drive colons escaped, quoted)."""
+    return "'%s'" % path.replace("\\", "/").replace(":", "\\:")
+
+
+def write_tonemap_lut(path, curve_fn, dst_peak, size=LUT_SIZE, w=LUT_MAXRGB_WEIGHT):
+    """.cube 3D LUT: PQ BT.2020 R'G'B' -> linear BT.709 RGB, 1.0 = dst_peak nits."""
+    lin = [pq_to_nits(i / (size - 1)) for i in range(size)]
+    cache = {}
+
+    def cv(n):
+        v = cache.get(n)
+        if v is None:
+            v = cache[n] = curve_fn(n)
+        return v
+    rows = ["LUT_3D_SIZE %d" % size]
+    ap = rows.append
+    for b in lin:
+        for g in lin:
+            gy = 0.6780 * g + 0.0593 * b
+            r_g = -0.5876 * g - 0.0728 * b
+            g_g = 1.1329 * g - 0.0083 * b
+            b_g = -0.1006 * g + 1.1187 * b
+            for r in lin:
+                y = 0.2627 * r + gy
+                if y <= 1e-9:
+                    ap("0 0 0")
+                    continue
+                c0, c1, c2 = 1.6605 * r + r_g, g_g - 0.1246 * r, b_g - 0.0182 * r   # BT.2020 -> BT.709
+                mx = max(c0, c1, c2, y)
+                k = (curve_fn(y) / y) ** (1 - w) * (cv(mx) / mx) ** w / dst_peak
+                ym = y * k
+                c0 *= k
+                c1 *= k
+                c2 *= k
+                t = 1.0                        # still out of range: desaturate toward grey of equal luminance
+                for c in (c0, c1, c2):
+                    if c > 1.0:
+                        t = min(t, (1.0 - ym) / (c - ym))
+                    elif c < 0.0:
+                        t = min(t, ym / (ym - c))
+                if t < 1.0:
+                    c0, c1, c2 = ym + t * (c0 - ym), ym + t * (c1 - ym), ym + t * (c2 - ym)
+                ap("%.6f %.6f %.6f" % (min(max(c0, 0.0), 1.0), min(max(c1, 0.0), 1.0), min(max(c2, 0.0), 1.0)))
+    tmp = path + ".part"
+    with open(tmp, "w") as f:
+        f.write("\n".join(rows))
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+_lut_lock = threading.Lock()
+
+
+def tonemap_lut(curve, nits, src_peak):
+    """Path of the (cached) LUT for this curve / nits target / source peak."""
+    with _lut_lock:
+        path = os.path.join(_lut_folder(), "%s_%g_%d.cube" % (curve.replace(".", ""), nits, int(src_peak)))
+        if not os.path.isfile(path):
+            fn = (spline_curve if curve == "spline" else bt2446a_curve)(float(src_peak), float(nits))
+            write_tonemap_lut(path, fn, float(nits))
+    return path
+
+
+def _ratio(x):
+    try:
+        if isinstance(x, str) and "/" in x:
+            a, b = x.split("/", 1)
+            return float(a) / float(b)
+        return float(x)
+    except (TypeError, ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def source_peak_nits(v):
+    """Brightest highlight in the source: MaxCLL, else mastering display peak, else 1000 nits."""
+    maxcll = master = 0.0
+    for sd in v.get("side_data_list", []) or []:
+        t = (sd.get("side_data_type") or "").lower()
+        if "content light" in t:
+            maxcll = _ratio(sd.get("max_content"))
+        elif "mastering display" in t:
+            master = _ratio(sd.get("max_luminance"))
+    for val, src in ((maxcll, "MaxCLL"), (master, "mastering display")):
+        if 400 <= val <= 10000:
+            return val, src
+    return ASSUMED_MASTER_PEAK, "assumed"
+
+
 def tonemap_chain(tm, scale=None):
     """Filter chain HDR/DV -> SDR BT.709.
     scale: None, or (W, H, fit, ctb) to let libplacebo crop/scale on the GPU (output then needs pad/crop)."""
@@ -469,10 +645,19 @@ def tonemap_chain(tm, scale=None):
                 "contrast_recovery=0.3:apply_dolbyvision=1:colorspace=bt709:color_primaries=bt709:"
                 "color_trc=bt709:range=tv:format=%s%s" % (curve, tm["peak"], fmt, lp_scale))
     nits = float(tm.get("nits", 75))
-    curve = tm["curve"] if tm["curve"] in ZSCALE_CURVES else "mobius"
-    peak = max(1.0, ASSUMED_MASTER_PEAK / nits)
-    zs = ("zscale=t=linear:npl=%g,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=%s:desat=0:peak=%.3f,"
-          "zscale=t=bt709:m=bt709:r=tv:d=error_diffusion,format=%s" % (nits, curve, peak, fmt))
+    curve = tm["curve"] if tm["curve"] in NITS_CURVES else "mobius"
+    if curve in LUT_CURVES and not tm.get("hlg"):
+        lut = tonemap_lut(curve, nits, tm.get("src_peak", ASSUMED_MASTER_PEAK))
+        # PQ BT.2020 RGB -> (3D LUT: tone curve + gamut map) -> linear BT.709 relative to the nits target
+        zs = ("zscale,format=gbrpf32le,lut3d=file=%s:interp=tetrahedral,"
+              "zscale=tin=linear:pin=bt709:t=bt709:p=bt709:m=bt709:r=tv:d=error_diffusion,format=%s"
+              % (ff_filter_path(lut), fmt))
+    else:
+        if curve in LUT_CURVES:
+            curve = "mobius"
+        peak = max(1.0, ASSUMED_MASTER_PEAK / nits)
+        zs = ("zscale=t=linear:npl=%g,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=%s:desat=0:peak=%.3f,"
+              "zscale=t=bt709:m=bt709:r=tv:d=error_diffusion,format=%s" % (nits, curve, peak, fmt))
     if engine == "zscale":
         return zs
     # nits: libplacebo only decodes Dolby Vision into plain HDR10 (PQ / BT.2020) and scales on the GPU
@@ -584,9 +769,17 @@ def resolve_tonemap(v, opts):
         notes.append("Source: Dolby Vision profile %s -> SDR BT.709 (%s)" % (hi["dv_profile"], engine))
     else:
         notes.append("Source: HDR (%s) -> SDR BT.709 (%s)" % (hi["transfer"] or "?", engine))
+    curve = opts.get("tm_curve", "mobius")
+    src_peak, peak_src = source_peak_nits(v)
+    hlg = hi["transfer"] == "arib-std-b67" and engine == "zscale"
     if engine != "libplacebo":
         notes.append("HDR %s nits -> SDR white" % opts.get("sdr_nits", 75))
-    tm = {"engine": engine, "curve": opts.get("tm_curve", "mobius"), "nits": float(opts.get("sdr_nits", 75)),
+        if curve in LUT_CURVES:
+            if hlg:
+                notes.append("%s needs a PQ (HDR10) source - using mobius for this HLG file" % curve)
+            else:
+                notes.append("Tone curve %s, highlights up to %g nits (%s)" % (curve, src_peak, peak_src))
+    tm = {"src_peak": src_peak, "hlg": hlg, "engine": engine, "curve": curve, "nits": float(opts.get("sdr_nits", 75)),
           "peak": PEAK_MODES.get(opts.get("peak", "brighter"), PEAK_MODES["brighter"])[1],
           "tenbit": tenbit, "gamma": float(opts.get("sdr_gamma", 1.0)), "sat": float(opts.get("sdr_sat", 1.0))}
     return tm, tenbit, notes
@@ -728,6 +921,7 @@ def pipe_out_args(kind):
 def render_preview(ffmpeg, src, info, opts, at_seconds, png, log=print):
     """Render one FSBS frame (scaled to 1920 wide) with the current settings. Returns png path."""
     layout = opts["layout"]
+    os.makedirs(os.path.dirname(os.path.abspath(png)), exist_ok=True)
     if layout == "mvc":
         return preview_mvc(ffmpeg, src, info, opts, at_seconds, png, log)
     variants = range(len(MV_VIEW_VARIANTS)) if layout == "mvhevc" else [0]
@@ -2506,7 +2700,7 @@ class App:
 
     def _method_changed(self, reset):
         m = self._key(TM_ENGINES, self.v_tme.get())
-        curves = ADAPTIVE_CURVES if m == "libplacebo" else ZSCALE_CURVES
+        curves = ADAPTIVE_CURVES if m == "libplacebo" else NITS_CURVES
         self.cb_curve.configure(values=curves)
         if reset or self.v_curve.get() not in curves:
             self.v_curve.set(curves[0])
